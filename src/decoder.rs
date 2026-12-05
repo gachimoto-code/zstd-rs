@@ -492,10 +492,9 @@ impl Decoder {
                     if output.len() - start + block_size > max_output_size {
                         return Err(Error::OutputTooLarge);
                     }
-                    // ブロックサイズは 128 KB 以下なので、1 バイトずつ追記する
-                    for _ in 0..block_size {
-                        output.push(byte);
-                    }
+                    // ブロックサイズ分を同じバイトで一括して埋める
+                    // (容量はブロック開始時に block_max 分が確保済みである)
+                    output.resize(output.len() + block_size, byte);
                 }
                 BlockType::Compressed => {
                     if input.len() < cursor + block_size {
@@ -899,9 +898,9 @@ impl Decoder {
                             return Err(Error::UnexpectedEof);
                         }
                         let byte = block[header_len];
-                        for _ in 0..regenerated_size {
-                            self.literals.push(byte);
-                        }
+                        // RLE リテラルは同じバイトの繰り返しなので一括で埋める
+                        self.literals
+                            .resize(self.literals.len() + regenerated_size, byte);
                         // RLE のセクション内容は 1 バイト
                         // (RFC 8878 Section 3.1.1.3.1.3)
                         Ok(header_len + 1)
@@ -1419,47 +1418,50 @@ impl Decoder {
             return Err(Error::BadOffset);
         }
         let frame_pos = output.len() - frame_start;
-        let length = match_length as usize;
-        // 出力側を参照する高速経路。参照元が出力内かつ Window_Size 以内なら
-        // 辞書の内容は関係しない (RFC 8878 Section 3.1.1.5)。
-        if offset <= frame_pos as u64 && offset <= self.window_size {
-            let offset_usize = offset as usize;
-            if offset_usize >= length {
-                // 非オーバーラップ
-                let source = output.len() - offset_usize;
-                // コピー元とコピー先は重ならない
-                output.extend_from_within(source..source + length);
-            } else {
-                // オーバーラップするマッチは offset バイトずつ複製する
-                let mut remaining = length;
-                while remaining > 0 {
-                    let chunk = offset_usize.min(remaining);
-                    let source = output.len() - offset_usize;
-                    // chunk <= offset なのでコピー元とコピー先は重ならない
-                    output.extend_from_within(source..source + chunk);
-                    remaining -= chunk;
-                }
+        let mut length = match_length as usize;
+        if offset > frame_pos as u64 {
+            // 参照先が辞書側へはみ出す場合は、まず辞書の末尾側をまとめて
+            // コピーする。はみ出し量が辞書より大きい場合は不正である
+            // (従来の 1 バイトずつの経路でも先頭の 1 バイトで同じ判定になる)。
+            let into_dictionary = offset - frame_pos as u64;
+            if into_dictionary > dictionary_content.len() as u64 {
+                return Err(Error::BadOffset);
             }
-            return Ok(());
-        }
-        if offset <= frame_pos as u64 {
+            let dict_len = dictionary_content.len();
+            let from_dict = (into_dictionary as usize).min(length);
+            let dict_start = dict_len - into_dictionary as usize;
+            output.extend_from_slice(&dictionary_content[dict_start..dict_start + from_dict]);
+            length -= from_dict;
+            if length == 0 {
+                return Ok(());
+            }
+            // ここでは offset が現在の展開位置と一致しており、残りは
+            // 出力の先頭から読む (v1.6.0 の ZSTD_execSequenceEnd と同じ分岐)
+        } else if offset > self.window_size {
             // 出力内を参照しているがウィンドウ外
             return Err(Error::BadOffset);
         }
-
-        for _ in 0..match_length {
-            let frame_pos = output.len() - frame_start;
-            if offset > frame_pos as u64 {
-                let into_dictionary = offset - frame_pos as u64;
-                if into_dictionary > dictionary_content.len() as u64 {
-                    return Err(Error::BadOffset);
-                }
-                let index = dictionary_content.len() - into_dictionary as usize;
-                output.push(dictionary_content[index]);
-            } else {
-                let source = output.len() - offset as usize;
-                let byte = output[source];
-                output.push(byte);
+        // 出力側を参照する経路。参照元が出力内なら辞書の内容は関係しない
+        // (RFC 8878 Section 3.1.1.5)。
+        let offset_usize = offset as usize;
+        if offset_usize == 1 {
+            // オーバーラップかつオフセット 1 は末尾バイトの繰り返しである
+            let byte = output[output.len() - 1];
+            output.resize(output.len() + length, byte);
+        } else if offset_usize >= length {
+            // 非オーバーラップ
+            let source = output.len() - offset_usize;
+            // コピー元とコピー先は重ならない
+            output.extend_from_within(source..source + length);
+        } else {
+            // オーバーラップするマッチは offset バイトずつ複製する
+            let mut remaining = length;
+            while remaining > 0 {
+                let chunk = offset_usize.min(remaining);
+                let source = output.len() - offset_usize;
+                // chunk <= offset なのでコピー元とコピー先は重ならない
+                output.extend_from_within(source..source + chunk);
+                remaining -= chunk;
             }
         }
         Ok(())
