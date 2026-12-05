@@ -288,17 +288,24 @@ impl HuffmanTable {
         count: usize,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        // 出力の再確保を避ける
-        out.reserve(count);
-        let max_bits = u32::from(self.max_bits);
-        let entries = &self.entries;
-        for _ in 0..count {
-            // 上位 max_bits ビットでテーブルを引く
-            // (ストリーム末尾に達した分は 0 ビットとして埋められる)
-            let index = reader.peek_bits(max_bits) as usize;
-            let entry = entries[index];
-            out.push(entry.symbol);
-            reader.skip_bits(u32::from(entry.nb_bits));
+        // 出力先を先に確保し、インデックスで書き込む
+        // (シンボルごとの push と境界チェックを避けるため)。
+        // 全バイトを復号して書き込むため、既存の内容は問題にならない。
+        let out_start = out.len();
+        out.resize(out_start + count, 0);
+        // 4 ストリーム側と同じく、1 回の先読み (最大 44 ビット分) から
+        // 最大 4 シンボルを取り出し、消費は 1 回の skip_bits にまとめる。
+        // 末尾の消費検証は従来どおり最後に行う。
+        let mut written = 0usize;
+        while written < count {
+            let batch = (count - written).min(4);
+            let n = self.decode_up_to_four(
+                reader,
+                &mut out[out_start + written..out_start + written + batch],
+                batch,
+            );
+            debug_assert!(n > 0, "batch decode must make progress");
+            written += n;
         }
         if !reader.fully_consumed() || reader.overflowed() {
             // 有効ビットを使い切っていない、または先頭を超えて読んだ場合は不正
